@@ -1,0 +1,915 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+    <title>횡단보도 안내 시스템</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link href="https://fonts.googleapis.com/css2?family=Noto+Sans+KR:wght@400;700;900&family=JetBrains+Mono:wght@700&display=swap" rel="stylesheet">
+    <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@latest/dist/tf.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@teachablemachine/image@latest/dist/teachablemachine-image.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
+
+    <style>
+        :root {
+            --safe:    #00e676;
+            --danger:  #ff1744;
+            --warn:    #ffab00;
+            --bg:      #050a0e;
+            --panel:   #0d1821;
+            --border:  #1a2a3a;
+            --text:    #e8f0f7;
+            --muted:   #4a6070;
+        }
+
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+
+        body {
+            background: var(--bg);
+            color: var(--text);
+            font-family: 'Noto Sans KR', sans-serif;
+            height: 100dvh;
+            display: flex;
+            flex-direction: column;
+            overflow: hidden;
+        }
+
+        /* ── 카메라 영역 ── */
+        #camera-area {
+            position: relative;
+            flex: 1 1 60%;
+            background: #000;
+            overflow: hidden;
+            min-height: 0;
+        }
+
+        #camera-area canvas,
+        #camera-area video {
+            width: 100%;
+            height: 100%;
+            object-fit: cover;
+            display: block;
+        }
+
+        /* ROI 오버레이 */
+        #roi-overlay {
+            position: absolute;
+            border: 2px dashed rgba(255, 213, 0, 0.8);
+            background: rgba(255, 213, 0, 0.04);
+            pointer-events: none;
+            display: none;
+            border-radius: 4px;
+        }
+        #roi-label {
+            position: absolute;
+            top: -22px;
+            left: 0;
+            font-size: 11px;
+            color: #ffd500;
+            font-family: 'JetBrains Mono', monospace;
+            white-space: nowrap;
+            background: rgba(0,0,0,0.6);
+            padding: 2px 6px;
+            border-radius: 4px;
+        }
+
+        /* 디버그 패널 */
+        #debug-panel {
+            position: absolute;
+            top: 10px;
+            left: 10px;
+            background: rgba(5, 10, 14, 0.85);
+            border: 1px solid var(--border);
+            border-radius: 8px;
+            padding: 10px 14px;
+            font-size: 11px;
+            font-family: 'JetBrains Mono', monospace;
+            line-height: 2;
+            display: none;
+            color: #7ec8e3;
+            backdrop-filter: blur(6px);
+        }
+        #debug-panel .dv { color: #e8f0f7; }
+
+        /* 상태 뱃지 */
+        #signal-badge {
+            position: absolute;
+            top: 12px;
+            right: 12px;
+            padding: 6px 14px;
+            border-radius: 20px;
+            font-size: 12px;
+            font-weight: 700;
+            font-family: 'JetBrains Mono', monospace;
+            background: rgba(0,0,0,0.7);
+            border: 1px solid var(--border);
+            letter-spacing: 0.05em;
+            transition: all 0.3s;
+        }
+
+        /* 로딩 바 */
+        #loading-bar {
+            position: absolute;
+            bottom: 0; left: 0;
+            height: 3px;
+            background: linear-gradient(90deg, var(--safe), #00bcd4);
+            width: 0%;
+            transition: width 0.4s ease;
+        }
+
+        /* 도구 버튼 */
+        #toolbar {
+            position: absolute;
+            bottom: 12px;
+            right: 10px;
+            display: flex;
+            gap: 6px;
+        }
+        .tool-btn {
+            background: rgba(5, 10, 14, 0.8);
+            border: 1px solid var(--border);
+            color: var(--muted);
+            border-radius: 6px;
+            padding: 5px 10px;
+            font-size: 11px;
+            font-family: 'JetBrains Mono', monospace;
+            cursor: pointer;
+            transition: color 0.2s, border-color 0.2s;
+        }
+        .tool-btn:hover { color: var(--text); border-color: var(--safe); }
+        .tool-btn.active { color: var(--safe); border-color: var(--safe); }
+
+        /* ── 정보 패널 ── */
+        #info-area {
+            flex: 0 0 auto;
+            background: var(--panel);
+            border-top: 4px solid var(--safe);
+            padding: 18px 20px 20px;
+            display: flex;
+            flex-direction: column;
+            gap: 10px;
+            cursor: pointer;
+            transition: border-color 0.3s;
+            user-select: none;
+            -webkit-tap-highlight-color: transparent;
+        }
+        #info-area.danger  { border-top-color: var(--danger); }
+        #info-area.warn    { border-top-color: var(--warn); }
+
+        #main-msg {
+            font-size: clamp(1.3rem, 5vw, 1.9rem);
+            font-weight: 900;
+            line-height: 1.25;
+            word-break: keep-all;
+            letter-spacing: -0.02em;
+        }
+        #sub-msg {
+            font-size: clamp(0.8rem, 3vw, 0.95rem);
+            color: var(--muted);
+            word-break: keep-all;
+            line-height: 1.4;
+            min-height: 1.2em;
+        }
+
+        /* 통계 행 */
+        #stats-row {
+            display: grid;
+            grid-template-columns: repeat(4, 1fr);
+            gap: 8px;
+            margin-top: 4px;
+        }
+        .stat-card {
+            background: rgba(0,0,0,0.3);
+            border: 1px solid var(--border);
+            border-radius: 8px;
+            padding: 8px 6px;
+            text-align: center;
+        }
+        .stat-val {
+            display: block;
+            font-family: 'JetBrains Mono', monospace;
+            font-size: clamp(0.85rem, 3vw, 1.05rem);
+            font-weight: 700;
+            color: var(--text);
+            margin-bottom: 2px;
+        }
+        .stat-lbl {
+            font-size: 10px;
+            color: var(--muted);
+            letter-spacing: 0.03em;
+        }
+        .stat-card.highlight .stat-val { color: var(--safe); }
+        .stat-card.warn-val .stat-val  { color: var(--warn); }
+        .stat-card.danger-val .stat-val { color: var(--danger); }
+
+        /* 탭 힌트 */
+        #tap-hint {
+            font-size: 10px;
+            color: #2a3a4a;
+            text-align: center;
+            letter-spacing: 0.05em;
+        }
+
+        /* ── 오버레이 ── */
+        #overlay {
+            position: fixed; inset: 0;
+            background: radial-gradient(ellipse at center, #0d1821 0%, #050a0e 100%);
+            z-index: 300;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            gap: 24px;
+            padding: 30px;
+        }
+
+        .logo {
+            font-size: 3rem;
+            margin-bottom: 4px;
+        }
+        #overlay h1 {
+            font-size: 1.4rem;
+            font-weight: 900;
+            color: var(--safe);
+            letter-spacing: -0.02em;
+            text-align: center;
+        }
+        #overlay p {
+            font-size: 0.88rem;
+            color: var(--muted);
+            text-align: center;
+            line-height: 1.7;
+            max-width: 340px;
+        }
+
+        .btn-row { display: flex; gap: 12px; flex-wrap: wrap; justify-content: center; }
+
+        .btn-start {
+            padding: 18px 40px;
+            font-size: 1.1rem;
+            font-weight: 700;
+            font-family: 'Noto Sans KR', sans-serif;
+            border: none;
+            border-radius: 50px;
+            background: var(--safe);
+            color: #050a0e;
+            cursor: pointer;
+            transition: transform 0.1s, box-shadow 0.2s;
+            box-shadow: 0 0 30px rgba(0, 230, 118, 0.3);
+            letter-spacing: -0.01em;
+        }
+        .btn-start:active { transform: scale(0.96); }
+
+        .btn-secondary {
+            padding: 18px 28px;
+            font-size: 1rem;
+            font-weight: 700;
+            font-family: 'Noto Sans KR', sans-serif;
+            border: 2px solid var(--border);
+            border-radius: 50px;
+            background: transparent;
+            color: var(--muted);
+            cursor: pointer;
+            transition: border-color 0.2s, color 0.2s;
+        }
+        .btn-secondary:hover { border-color: var(--text); color: var(--text); }
+
+        #video-input { display: none; }
+        label[for="video-input"] {
+            padding: 18px 28px;
+            font-size: 1rem;
+            font-weight: 700;
+            font-family: 'Noto Sans KR', sans-serif;
+            border: 2px solid var(--border);
+            border-radius: 50px;
+            background: transparent;
+            color: var(--muted);
+            cursor: pointer;
+            transition: border-color 0.2s, color 0.2s;
+        }
+        label[for="video-input"]:hover { border-color: var(--text); color: var(--text); }
+
+        .notice {
+            font-size: 0.75rem;
+            color: #2a3a4a;
+            text-align: center;
+        }
+
+        /* 점멸 애니메이션 */
+        @keyframes warn-pulse {
+            0%, 100% { opacity: 1; }
+            50% { opacity: 0.6; }
+        }
+        .blinking #main-msg { animation: warn-pulse 0.8s ease infinite; }
+    </style>
+</head>
+<body>
+
+<!-- 시작 오버레이 -->
+<div id="overlay">
+    <div class="logo">🚦</div>
+    <h1>횡단보도 안내 시스템</h1>
+    <p>시각장애인을 위한 실시간 신호 안내<br>카메라를 신호등 방향으로 향한 후 시작하세요</p>
+    <div class="btn-row">
+        <button class="btn-start" onclick="startApp('camera')">📷 카메라 시작</button>
+        <label for="video-input">🎬 영상 테스트</label>
+        <input type="file" id="video-input" accept="video/*" onchange="startApp('video', this)">
+    </div>
+    <p class="notice">카메라 · 위치 · 센서 권한이 필요합니다</p>
+</div>
+
+<!-- 카메라 영역 -->
+<div id="camera-area">
+    <div id="roi-overlay"><span id="roi-label">OCR 영역 (숫자 인식)</span></div>
+    <div id="debug-panel">
+        <div>SIGNAL  <span class="dv" id="d-class">-</span></div>
+        <div>CONF    <span class="dv" id="d-conf">-</span></div>
+        <div>OCR     <span class="dv" id="d-ocr">-</span></div>
+        <div>BLINK   <span class="dv" id="d-blink">-</span></div>
+        <div>WIDTH   <span class="dv" id="d-width">-</span></div>
+        <div>SPEED   <span class="dv" id="d-speed">-</span></div>
+        <div>CROSS_T <span class="dv" id="d-crosst">-</span></div>
+    </div>
+    <div id="signal-badge">STANDBY</div>
+    <div id="toolbar">
+        <button class="tool-btn" id="btn-debug" onclick="toggleDebug()">디버그</button>
+        <button class="tool-btn" id="btn-roi"   onclick="toggleROI()">OCR영역</button>
+    </div>
+    <div id="loading-bar"></div>
+</div>
+
+<!-- 정보 패널 -->
+<div id="info-area" onclick="repeatSpeak()" aria-live="assertive" role="status">
+    <div id="main-msg">시스템 대기 중</div>
+    <div id="sub-msg">터치하면 음성 반복</div>
+    <div id="stats-row">
+        <div class="stat-card" id="sc-time">
+            <span class="stat-val" id="s-time">--</span>
+            <span class="stat-lbl">잔여시간</span>
+        </div>
+        <div class="stat-card" id="sc-cross">
+            <span class="stat-val" id="s-cross">--</span>
+            <span class="stat-lbl">예상횡단</span>
+        </div>
+        <div class="stat-card" id="sc-speed">
+            <span class="stat-val" id="s-speed">--</span>
+            <span class="stat-lbl">보행속도</span>
+        </div>
+        <div class="stat-card" id="sc-width">
+            <span class="stat-val" id="s-width">--</span>
+            <span class="stat-lbl">횡단거리</span>
+        </div>
+    </div>
+    <div id="tap-hint">화면을 탭하면 음성 반복</div>
+</div>
+
+<script>
+// ════════════════════════════════════════════════
+//  CONFIG
+// ════════════════════════════════════════════════
+const TM_MODEL_URL       = "https://teachablemachine.withgoogle.com/models/evw4CriFx/";
+const PREDICT_INTERVAL   = 200;   // ms
+const OCR_INTERVAL       = 1200;  // ms
+const BLINK_WIN          = 24;    // 점멸 감지 프레임 수
+const BLINK_VAR_THRESH   = 35;    // 밝기 분산 임계값
+const CONFIDENCE_MIN     = 0.90;  // 최소 신뢰도
+const SAFETY_BUFFER      = 3;     // 안전 여유 (초)
+const DEFAULT_SPEED      = 1.2;   // 기본 보행속도 (m/s)
+const STRIPE_M           = 1.0;   // 줄무늬+간격 1쌍 = 1m (50cm + 50cm)
+const SPEAK_DANGER_WAIT  = 3000;  // 위험 상황 재발화 간격
+const SPEAK_NORMAL_WAIT  = 5000;  // 일반 상황 재발화 간격
+
+// ════════════════════════════════════════════════
+//  STATE
+// ════════════════════════════════════════════════
+let model, webcam, maxPredictions;
+let videoEl        = null;
+let isVideoMode    = false;
+
+let signalState      = "unknown";  // TM 예측 결과 (확정)
+let signalCandidate  = "unknown";  // 후보 (아직 미확정)
+let signalStreak     = 0;          // 연속 동일 예측 횟수
+const STREAK_NEEDED  = 3;          // 몇 프레임 연속이어야 확정하는지
+let ocrTime        = null;        // OCR 잔여 시간 (초)
+let isBlinking     = false;       // 점멸 여부
+let estimatedWidth = null;        // 횡단 거리 (m)
+let walkSpeed      = DEFAULT_SPEED;
+
+let blinkBuf       = [];
+let speedHistory   = [];
+let lastGpsCoords  = null;
+let lastGpsMs      = null;
+
+let lastMsg        = "";
+let lastSpeakMs    = 0;
+let lastPredictTs  = 0;
+let lastOcrTs      = 0;
+let isOcrRunning   = false;
+
+let debugOn        = false;
+let roiOn          = false;
+let roiRect        = null;    // {x,y,w,h} 0~1 비율
+let ocrWorker      = null;
+
+// 별도 오프스크린 캔버스
+const blinkCanvas = document.createElement('canvas');
+const blinkCtx    = blinkCanvas.getContext('2d', { willReadFrequently: true });
+const ocrCanvas   = document.createElement('canvas');
+const ocrCtx      = ocrCanvas.getContext('2d', { willReadFrequently: true });
+const cwCanvas    = document.createElement('canvas');
+const cwCtx       = cwCanvas.getContext('2d', { willReadFrequently: true });
+
+// ════════════════════════════════════════════════
+//  ENTRY POINT
+// ════════════════════════════════════════════════
+async function startApp(mode, fileInput) {
+    document.getElementById('overlay').style.display = 'none';
+    setMsg("시스템 초기화 중...", "잠시만 기다려주세요");
+    speak(" ");
+
+    try {
+        // 1. Tesseract (Worker 실패 시 OCR 없이 계속 진행)
+        bar(10);
+        try {
+            ocrWorker = await Tesseract.createWorker('eng', 1, { logger: () => {} });
+            await ocrWorker.setParameters({ tessedit_char_whitelist: '0123456789' });
+        } catch (e) {
+            console.warn('OCR 비활성화 (환경 제한):', e.message);
+            ocrWorker = null;
+            // 잔여시간 카드에 상태 표시
+            document.getElementById('s-time').textContent = 'N/A';
+        }
+
+        // 2. TM 모델
+        bar(40);
+        model = await tmImage.load(TM_MODEL_URL + "model.json", TM_MODEL_URL + "metadata.json");
+        maxPredictions = model.getTotalClasses();
+
+        // 3. 입력 소스
+        bar(70);
+        if (mode === 'camera') {
+            await initCamera();
+        } else {
+            await initVideo(fileInput.files[0]);
+        }
+
+        // 4. 센서
+        bar(90);
+        initSensors();
+
+        bar(100);
+        setTimeout(() => bar(0), 600);
+
+        setMsg("분석 시작", "카메라를 신호등 방향으로 향하세요");
+        speak("시스템이 활성화되었습니다.");
+
+        requestAnimationFrame(mainLoop);
+    } catch (e) {
+        setMsg("초기화 오류", e.message);
+        speak("오류가 발생했습니다.");
+        console.error(e);
+    }
+}
+
+async function initCamera() {
+    const w = window.innerWidth;
+    const h = Math.floor(window.innerHeight * 0.6);
+    webcam = new tmImage.Webcam(w, h, false);
+    await webcam.setup({ facingMode: "environment" });
+    await webcam.play();
+    document.getElementById("camera-area").appendChild(webcam.canvas);
+    setDefaultROI(webcam.canvas.width, webcam.canvas.height);
+}
+
+async function initVideo(file) {
+    isVideoMode = true;
+    videoEl = document.createElement('video');
+    videoEl.src = URL.createObjectURL(file);
+    videoEl.loop = true;
+    videoEl.muted = true;
+    videoEl.playsInline = true;
+    videoEl.style.cssText = 'width:100%;height:100%;object-fit:cover;display:block;';
+    document.getElementById("camera-area").appendChild(videoEl);
+    await videoEl.play();
+    videoEl.addEventListener('loadedmetadata', () => {
+        setDefaultROI(videoEl.videoWidth, videoEl.videoHeight);
+    });
+}
+
+// ════════════════════════════════════════════════
+//  MAIN LOOP
+// ════════════════════════════════════════════════
+async function mainLoop(ts) {
+    const src = getSource();
+    if (!src) { requestAnimationFrame(mainLoop); return; }
+
+    if (!isVideoMode) webcam.update();
+
+    if (ts - lastPredictTs > PREDICT_INTERVAL) {
+        await runPrediction(src);
+        lastPredictTs = ts;
+    }
+
+    if (ts - lastOcrTs > OCR_INTERVAL) {
+        runOCR(src);     // async, non-blocking
+        lastOcrTs = ts;
+    }
+
+    detectBlink(src);
+    estimateCrosswalkWidth(src);
+    buildDecision();
+
+    requestAnimationFrame(mainLoop);
+}
+
+function getSource() {
+    if (isVideoMode) {
+        return (videoEl && !videoEl.paused && videoEl.readyState >= 2) ? videoEl : null;
+    }
+    return webcam ? webcam.canvas : null;
+}
+
+// ════════════════════════════════════════════════
+//  PREDICTION (Teachable Machine)
+// ════════════════════════════════════════════════
+async function runPrediction(src) {
+    if (!model) return;
+    const preds = await model.predict(src);
+
+    let top = { className: "unknown", probability: 0 };
+    for (const p of preds) {
+        if (p.probability > top.probability) top = p;
+    }
+
+    const detected = top.probability >= CONFIDENCE_MIN ? top.className : "low_confidence";
+
+    // 연속 N프레임 같은 결과여야 상태 확정 (오탐 방지)
+    if (detected === signalCandidate) {
+        signalStreak++;
+        if (signalStreak >= STREAK_NEEDED) {
+            signalState = detected;
+        }
+    } else {
+        signalCandidate = detected;
+        signalStreak = 1;
+        // 위험 상황(빨간불)은 즉시 반영
+        if (detected === "blinker redlight") signalState = detected;
+    }
+
+    const badge = document.getElementById('signal-badge');
+    badge.textContent = signalState.toUpperCase() + (signalStreak < STREAK_NEEDED ? ' ?' : '');
+
+    if (debugOn) {
+        $('d-class').textContent = top.className;
+        $('d-conf').textContent  = (top.probability * 100).toFixed(1) + '%';
+    }
+}
+
+// ════════════════════════════════════════════════
+//  BLINK DETECTION
+// ════════════════════════════════════════════════
+function detectBlink(src) {
+    if (signalState !== "blinker greenlight") {
+        blinkBuf = [];
+        isBlinking = false;
+        if (debugOn) $('d-blink').textContent = '비활성';
+        return;
+    }
+
+    const sw = srcW(src), sh = srcH(src);
+    const cx = sw * 0.5, cy = sh * 0.22;
+    const size = 50;
+
+    blinkCanvas.width = size;
+    blinkCanvas.height = size;
+    blinkCtx.drawImage(src, cx - size/2, cy - size/2, size, size, 0, 0, size, size);
+
+    const d = blinkCtx.getImageData(0, 0, size, size).data;
+    let bright = 0;
+    const pixels = size * size;
+    for (let i = 0; i < d.length; i += 4) {
+        bright += d[i] * 0.299 + d[i+1] * 0.587 + d[i+2] * 0.114;
+    }
+    bright /= pixels;
+
+    blinkBuf.push(bright);
+    if (blinkBuf.length > BLINK_WIN) blinkBuf.shift();
+
+    if (blinkBuf.length === BLINK_WIN) {
+        const mean = blinkBuf.reduce((a, b) => a + b) / BLINK_WIN;
+        const variance = blinkBuf.reduce((s, v) => s + (v - mean) ** 2, 0) / BLINK_WIN;
+        isBlinking = variance > BLINK_VAR_THRESH;
+    }
+
+    if (debugOn) $('d-blink').textContent = isBlinking ? '⚡ 점멸 감지!' : '안정';
+}
+
+// ════════════════════════════════════════════════
+//  OCR (Tesseract.js)
+// ════════════════════════════════════════════════
+async function runOCR(src) {
+    if (!ocrWorker || isOcrRunning || !roiRect) return;
+    isOcrRunning = true;
+
+    try {
+        const sw = srcW(src), sh = srcH(src);
+        const rx = Math.floor(roiRect.x * sw);
+        const ry = Math.floor(roiRect.y * sh);
+        const rw = Math.floor(roiRect.w * sw);
+        const rh = Math.floor(roiRect.h * sh);
+
+        if (rw < 10 || rh < 10) return;
+
+        ocrCanvas.width  = rw * 2;   // 2x 업스케일 → 인식률 향상
+        ocrCanvas.height = rh * 2;
+        ocrCtx.imageSmoothingEnabled = false;
+        ocrCtx.drawImage(src, rx, ry, rw, rh, 0, 0, rw * 2, rh * 2);
+
+        // 이진화 전처리
+        const imgData = ocrCtx.getImageData(0, 0, rw * 2, rh * 2);
+        binarize(imgData);
+        ocrCtx.putImageData(imgData, 0, 0);
+
+        const { data: { text } } = await ocrWorker.recognize(ocrCanvas);
+        const nums = text.match(/\d+/g);
+
+        if (nums?.length > 0) {
+            const v = parseInt(nums[0]);
+            if (v >= 1 && v <= 99) ocrTime = v;
+        }
+
+        if (debugOn) {
+            $('d-ocr').textContent = ocrTime !== null ? ocrTime + '초' : '미감지 (text: ' + text.trim() + ')';
+        }
+    } catch (e) {
+        console.warn('OCR error:', e);
+    } finally {
+        isOcrRunning = false;
+    }
+}
+
+function binarize(imgData) {
+    const d = imgData.data;
+    for (let i = 0; i < d.length; i += 4) {
+        const gray = d[i] * 0.299 + d[i+1] * 0.587 + d[i+2] * 0.114;
+        const bin  = gray > 128 ? 255 : 0;
+        d[i] = d[i+1] = d[i+2] = bin;
+    }
+}
+
+// ════════════════════════════════════════════════
+//  CROSSWALK WIDTH ESTIMATION
+// ════════════════════════════════════════════════
+function estimateCrosswalkWidth(src) {
+    if (!["crosswalk", "blinker greenlight", "blinker redlight"].includes(signalState)) return;
+
+    const sw = srcW(src), sh = srcH(src);
+    const scanH = Math.floor(sh * 0.25);
+    const scanY = sh - scanH;
+
+    cwCanvas.width  = sw;
+    cwCanvas.height = scanH;
+    cwCtx.drawImage(src, 0, scanY, sw, scanH, 0, 0, sw, scanH);
+
+    const d = cwCtx.getImageData(0, 0, sw, scanH).data;
+    const scanX = Math.floor(sw / 2);
+
+    let stripeCount = 0;
+    let prevWhite = false;
+    for (let y = 0; y < scanH; y++) {
+        const idx = (y * sw + scanX) * 4;
+        const bright = d[idx] * 0.299 + d[idx+1] * 0.587 + d[idx+2] * 0.114;
+        const isWhite = bright > 175;
+        if (isWhite && !prevWhite) stripeCount++;
+        prevWhite = isWhite;
+    }
+
+    if (stripeCount >= 2) {
+        const est = stripeCount * STRIPE_M;
+        // 지수이동평균으로 노이즈 제거
+        estimatedWidth = estimatedWidth
+            ? estimatedWidth * 0.75 + est * 0.25
+            : est;
+    }
+
+    if (debugOn) $('d-width').textContent = estimatedWidth ? estimatedWidth.toFixed(1) + 'm' : '-';
+}
+
+// ════════════════════════════════════════════════
+//  SENSORS (GPS + DeviceMotion)
+// ════════════════════════════════════════════════
+function initSensors() {
+    // GPS 보행 속도
+    if ('geolocation' in navigator) {
+        navigator.geolocation.watchPosition(
+            pos => {
+                const now = Date.now();
+                if (lastGpsCoords && lastGpsMs) {
+                    const dt = (now - lastGpsMs) / 1000;
+                    if (dt >= 1) {
+                        const dist = haversine(lastGpsCoords, pos.coords);
+                        const spd  = dist / dt;
+                        if (spd > 0.3 && spd < 3.5) {
+                            speedHistory.push(spd);
+                            if (speedHistory.length > 6) speedHistory.shift();
+                            walkSpeed = speedHistory.reduce((a, b) => a + b) / speedHistory.length;
+                        }
+                    }
+                }
+                lastGpsCoords = pos.coords;
+                lastGpsMs     = now;
+                if (debugOn) $('d-speed').textContent = walkSpeed.toFixed(2) + 'm/s (GPS)';
+            },
+            () => { if (debugOn) $('d-speed').textContent = walkSpeed.toFixed(2) + 'm/s (기본값)'; },
+            { enableHighAccuracy: true, maximumAge: 500 }
+        );
+    }
+}
+
+function haversine(c1, c2) {
+    const R = 6371000;
+    const φ1 = c1.latitude  * Math.PI / 180;
+    const φ2 = c2.latitude  * Math.PI / 180;
+    const Δφ = (c2.latitude  - c1.latitude)  * Math.PI / 180;
+    const Δλ = (c2.longitude - c1.longitude) * Math.PI / 180;
+    const a  = Math.sin(Δφ/2)**2 + Math.cos(φ1) * Math.cos(φ2) * Math.sin(Δλ/2)**2;
+    return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1-a));
+}
+
+// ════════════════════════════════════════════════
+//  DECISION ENGINE
+// ════════════════════════════════════════════════
+function buildDecision() {
+    const infoArea = document.getElementById('info-area');
+    infoArea.classList.remove('danger', 'warn', 'blinking');
+
+    const crossW    = estimatedWidth || 8;         // 기본값 8m (일반적 도로폭)
+    const crossT    = crossW / walkSpeed;          // 예상 횡단 시간 (초)
+    const remaining = ocrTime;                     // OCR 잔여 시간
+
+    // 통계 업데이트
+    $('s-time').textContent  = remaining !== null ? remaining + '초' : '--';
+    $('s-cross').textContent = crossT.toFixed(1) + '초';
+    $('s-speed').textContent = walkSpeed.toFixed(1) + 'm/s';
+    $('s-width').textContent = crossW.toFixed(0)  + 'm';
+    if (debugOn) $('d-crosst').textContent = crossT.toFixed(1) + 's';
+
+    // 통계 카드 하이라이트 초기화
+    ['sc-time','sc-cross','sc-speed','sc-width'].forEach(id => {
+        const el = document.getElementById(id);
+        el.classList.remove('highlight', 'warn-val', 'danger-val');
+    });
+
+    let mainText = "";
+    let subText  = "";
+    let speakInterval = SPEAK_NORMAL_WAIT;
+
+    switch (signalState) {
+        case "blinker redlight":
+            mainText = "🔴 정지하세요";
+            subText  = "빨간 신호입니다. 신호가 바뀔 때까지 기다리세요.";
+            infoArea.classList.add('danger');
+            document.getElementById('sc-time').classList.add('danger-val');
+            speakInterval = SPEAK_DANGER_WAIT;
+            if (navigator.vibrate) navigator.vibrate([200, 100, 200]);
+            break;
+
+        case "blinker greenlight":
+            if (isBlinking) {
+                // 점멸 → 곧 신호 바뀜
+                mainText = "⚠️ 신호가 곧 바뀝니다";
+                subText  = remaining
+                    ? `${remaining}초 남음 — 시간이 촉박합니다. 다음 신호를 기다리세요.`
+                    : "점멸 감지 — 건너지 마세요";
+                infoArea.classList.add('warn', 'blinking');
+                document.getElementById('sc-time').classList.add('warn-val');
+                speakInterval = 4000;
+                if (navigator.vibrate) navigator.vibrate([100, 50, 100]);
+            } else if (remaining !== null) {
+                // OCR 잔여 시간 있음 → 정밀 판단
+                if (remaining >= crossT + SAFETY_BUFFER) {
+                    mainText = "✅ 건너세요";
+                    subText  = `${remaining}초 남음 · 예상 횡단 ${crossT.toFixed(0)}초 · 충분히 안전합니다`;
+                    document.getElementById('sc-time').classList.add('highlight');
+                } else if (remaining >= crossT) {
+                    mainText = "⚠️ 서두르세요";
+                    subText  = `${remaining}초 남음 · 예상 횡단 ${crossT.toFixed(0)}초 · 빠르게 건너야 합니다`;
+                    infoArea.classList.add('warn');
+                    document.getElementById('sc-time').classList.add('warn-val');
+                    speakInterval = 4000;
+                } else {
+                    mainText = "🛑 다음 신호를 기다리세요";
+                    subText  = `${remaining}초 남음 · 예상 횡단 ${crossT.toFixed(0)}초 · 시간이 부족합니다`;
+                    infoArea.classList.add('danger');
+                    document.getElementById('sc-time').classList.add('danger-val');
+                    speakInterval = SPEAK_DANGER_WAIT;
+                }
+            } else {
+                // OCR 없음 → 단순 안내
+                mainText = "🟢 초록불입니다";
+                subText  = "안전하게 건너세요";
+                document.getElementById('sc-time').classList.add('highlight');
+            }
+            break;
+
+        case "crosswalk":
+            mainText = "🚶 횡단보도 감지됨";
+            subText  = estimatedWidth
+                ? `횡단 거리 약 ${estimatedWidth.toFixed(0)}m · 신호를 확인하세요`
+                : "신호를 확인하세요";
+            break;
+
+        case "surround crosswalk":
+            mainText = "🛤 안전한 보도";
+            subText  = "횡단보도 주변입니다";
+            break;
+
+        case "low_confidence":
+            mainText = "🔍 분석 중...";
+            subText  = "카메라를 신호등 방향으로 향하세요";
+            break;
+
+        default:
+            return;
+    }
+
+    setMsg(mainText, subText);
+
+    // 음성 안내
+    const now = Date.now();
+    if (mainText !== lastMsg || now - lastSpeakMs > speakInterval) {
+        const clean = mainText.replace(/[🔴🟢✅⚠️🛑🚶🛤🔍]/gu, '').trim();
+        speak(clean + ". " + subText);
+        lastMsg     = mainText;
+        lastSpeakMs = now;
+    }
+}
+
+// ════════════════════════════════════════════════
+//  UI HELPERS
+// ════════════════════════════════════════════════
+function setMsg(main, sub = "") {
+    document.getElementById('main-msg').textContent = main;
+    document.getElementById('sub-msg').textContent  = sub;
+}
+
+function bar(pct) {
+    document.getElementById('loading-bar').style.width = pct + '%';
+}
+
+let lastSpeakText = "";
+function speak(text) {
+    if (!window.speechSynthesis || !text.trim()) return;
+    lastSpeakText = text;
+    if (window.speechSynthesis.speaking) window.speechSynthesis.cancel();
+    const u = new SpeechSynthesisUtterance(text);
+    u.lang = 'ko-KR';
+    u.rate = 1.1;
+    u.pitch = 1.0;
+    window.speechSynthesis.speak(u);
+}
+
+function repeatSpeak() {
+    if (lastSpeakText) speak(lastSpeakText);
+}
+
+function toggleDebug() {
+    debugOn = !debugOn;
+    document.getElementById('debug-panel').style.display = debugOn ? 'block' : 'none';
+    document.getElementById('btn-debug').classList.toggle('active', debugOn);
+}
+
+function toggleROI() {
+    roiOn = !roiOn;
+    document.getElementById('roi-overlay').style.display = roiOn ? 'block' : 'none';
+    document.getElementById('btn-roi').classList.toggle('active', roiOn);
+}
+
+function setDefaultROI(sw, sh) {
+    roiRect = { x: 0.25, y: 0.04, w: 0.50, h: 0.38 };
+    updateROI();
+}
+
+function updateROI() {
+    if (!roiRect) return;
+    const area = document.getElementById('camera-area');
+    const dw = area.offsetWidth, dh = area.offsetHeight;
+    const roi = document.getElementById('roi-overlay');
+    roi.style.left   = (roiRect.x * dw) + 'px';
+    roi.style.top    = (roiRect.y * dh) + 'px';
+    roi.style.width  = (roiRect.w * dw) + 'px';
+    roi.style.height = (roiRect.h * dh) + 'px';
+}
+
+// 창 크기 변경 시 ROI 위치 업데이트
+window.addEventListener('resize', updateROI);
+
+// ════════════════════════════════════════════════
+//  UTILS
+// ════════════════════════════════════════════════
+function srcW(src) { return src instanceof HTMLVideoElement ? src.videoWidth  : src.width;  }
+function srcH(src) { return src instanceof HTMLVideoElement ? src.videoHeight : src.height; }
+function $(id)     { return document.getElementById(id); }
+</script>
+</body>
+</html>
